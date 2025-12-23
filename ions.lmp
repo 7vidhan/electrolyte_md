@@ -1,0 +1,226 @@
+# ------------------------------------------------------------------------------
+# LAMMPS Script for mW Water with Na/Cl Ions Boiling over Platinum Wall
+# ------------------------------------------------------------------------------
+
+# mpirun -np 10 lmp -in ions.lmp 
+
+# 1. INITIALIZATION
+units           metal           # Energy = eV, Time = ps, Distance = Angstrom
+dimension       3
+boundary        p p f           # Periodic in X/Y, Fixed in Z (Non-periodic)
+atom_style      atomic
+
+# 2. REGION AND GEOMETRY DEFINITION
+# Create simulation box
+region          box block 0 70.0 0 39.2 -1 121 units box
+create_box      4 box           # Type 1: Pt, Type 2: mW Water, Type 3: Na, Type 4: Cl
+
+##################################################################################################################
+######################################### Create Platinum Wall (FCC Lattice)######################################
+##################################################################################################################
+# Pt lattice constant approx 3.92 Angstrom
+lattice         fcc 3.92
+region          bot_wall_region block INF INF INF INF 0 8 units box
+create_atoms    1 region bot_wall_region
+region          top_wall_region block INF INF INF INF 111 121 units box
+create_atoms    1 region top_wall_region
+############ Heat flux bottom (HOT)
+region          bot_surface_region block INF INF INF INF 5.5 8 units box
+############ Heat flux top (COLD)
+region          top_surface_region block INF INF INF INF 111 113 units box
+############ Langevin bottom (HOT)
+region          bot_langevin_region block INF INF INF INF 2 4 units box
+############ Langevin top (COLD)
+region          top_langevin_region block INF INF INF INF 117 119 units box
+############ Fix bottom (HOT)
+region          bot_fix_region block INF INF INF INF 0 2 units box
+############ Fix top (COLD)
+region          top_fix_region block INF INF INF INF 119 121 units box
+
+##################################################################################################################
+######################################## Create Electrolyte ##################################################
+##################################################################################################################
+lattice         fcc 3.1
+region          fluid_region block INF INF INF INF 50 75 units box
+create_atoms    2 region fluid_region
+
+# Create Na and Cl ions randomly in the fluid region
+# Adjust the number of ions as needed (e.g., 50 of each for ~0.1 M concentration)
+region          ion_region block INF INF INF INF 20 90 units box
+create_atoms    3 random 200 345678 ion_region overlap 1.8 maxtry 10000  # Na ions
+create_atoms    4 random 200 987654 ion_region overlap 1.8 maxtry 10000  # Cl ions
+
+# 3. DEFINE MASSES
+mass            1 195.08        # Platinum
+mass            2 18.015        # mW Water (approx mass of H2O)
+mass            3 22.99         # Sodium (Na)
+mass            4 35.45         # Chlorine (Cl)
+
+# 4. DEFINE GROUPS
+group           bot_wall region bot_wall_region
+group           top_wall region top_wall_region
+group           bot_surface region bot_surface_region
+group           top_surface region top_surface_region
+group           top_langevin region top_langevin_region
+group           bot_langevin region bot_langevin_region
+group           bot_fix region bot_fix_region
+group           top_fix region top_fix_region
+group           pt_wall type 1
+group           mW_water type 2
+group           Na_ions type 3
+group           Cl_ions type 4
+group           ions type 3 4
+group           fluid type 2 3 4  # All fluid components
+
+# 5. INTERATOMIC POTENTIALS (Hybrid SW/LJ)
+pair_style      hybrid/overlay sw lj/cut 10.0
+
+# Define SW potential for mW-mW interactions (Type 2-2)
+# Use NULL for atoms not described by this potential
+pair_coeff      * * sw mW_metal.sw NULL mW NULL NULL
+
+# Define LJ potentials
+# Pt-Pt
+pair_coeff      1 1 lj/cut 0.6 2.5
+
+# Pt-mW interaction (wettability)
+pair_coeff      1 2 lj/cut 0.05 3.0
+
+# Pt-Na interaction
+pair_coeff      1 3 lj/cut 0.08 2.8
+
+# Pt-Cl interaction
+pair_coeff      1 4 lj/cut 0.08 3.0
+
+# mW-Na interaction (attractive for hydration)
+pair_coeff      2 3 lj/cut 0.15 3.2
+
+# mW-Cl interaction (attractive for hydration)
+pair_coeff      2 4 lj/cut 0.15 3.4
+
+# Na-Na repulsion
+pair_coeff      3 3 lj/cut 0.05 2.3
+
+# Cl-Cl repulsion
+pair_coeff      4 4 lj/cut 0.05 3.6
+
+# Na-Cl interaction (ionic attraction)
+pair_coeff      3 4 lj/cut 0.20 2.8
+
+# 6. SETUP: DYNAMICS AND CONSTRAINTS
+
+# Fix the bottom-most and top-most layers
+fix             fix_bot bot_fix setforce 0.0 0.0 0.0
+fix             fix_top top_fix setforce 0.0 0.0 0.0
+
+# 7. EQUILIBRATION (Liquid Phase)
+velocity        all create 300.0 12345 dist gaussian
+
+# Langevin thermostats for wall control layers
+fix             lang_bot_eq bot_langevin langevin 500.0 500.0 0.1 65432
+fix             lang_top_eq top_langevin langevin 300.0 300.0 0.1 12345
+# NVE for all Pt atoms to integrate their motion
+fix             nve_pt pt_wall nve
+
+timestep        0.001
+
+# Visual output
+compute         WaterTemp mW_water temp
+compute         botWallTemp bottom_wall temp
+compute         topWallTemp top_wall temp
+compute         FluidTemp fluid temp
+dump            1 all custom 500 equilibrate.lammpstrj id type x y z vx vy vz
+thermo          500
+thermo_style    custom step c_botWallTemp c_topWallTemp c_FluidTemp
+
+run             200000
+
+####################################################################################################
+########################################## THERMAL EQUILIBRIUM #####################################
+####################################################################################################
+unfix           lang_bot_eq
+unfix           lang_top_eq
+fix             heat_bot bot_langevin langevin 500.0 500.0 0.1 65432 tally yes
+fix             heat_top top_langevin langevin 300.0 300.0 0.1 12345 tally yes
+
+fix             heat_top top_wall langevin 300.0 300.0 0.1 12345 tally yes
+fix             integrate_top top_wall nve
+
+# NVE for fluid
+fix             nve_fluid fluid nve
+
+timestep        0.001
+
+run             1500000
+undump          1
+
+
+########################################################################################################
+########################################### 8. Production PHASE ########################################
+########################################################################################################
+# Remove previous thermostat
+#unfix           1
+#unfix           2
+# 4. Apply Electric Field to Ions (downward, z-direction)
+# Electric field strength calculation:
+# For 5V across ~60 Angstrom gap: E = V/d = 5V / 60Å = 0.0833 V/Å
+# In metal units (eV/Å/e): E = 0.0833 V/Å = 0.0833 eV/Å/e
+# Force on ions: F = q*E (positive for Na, negative for Cl)
+# Na: F = +1e * 0.0833 = +0.0833 eV/Å (downward, so negative z)
+# Cl: F = -1e * 0.0833 = -0.0833 eV/Å (upward, so positive z)
+fix             efield_na Na_ions addforce 0.0 0.0 -0.0833
+fix             efield_cl Cl_ions addforce 0.0 0.0 0.0833
+
+# Reset timestep counter for clean data
+reset_timestep  0
+
+# Start recording the boiling file
+dump            2 all custom 500 production.lammpstrj id type x y z vx vy vz
+dump            3 bot_surface custom 500 vdos.dat id type x y z vx vy vz
+
+# Compute density profiles in z-direction bins
+compute         chunk_bins all chunk/atom bin/1d z lower 1.0 units box
+
+# Compute per-atom stress tensor
+compute         stress_atom all stress/atom NULL
+
+# Compute pressure components in each z-slab
+# This averages the stress tensor components in each chunk
+fix             pressure_profile all ave/chunk 100 500 50000 chunk_bins &
+                c_stress_atom[1] c_stress_atom[2] c_stress_atom[3] &
+                c_stress_atom[4] c_stress_atom[5] c_stress_atom[6] &
+                file pressTensor.profile
+
+# Compute number density for each species in each bin
+fix             density_water mW_water ave/chunk 100 500 50000 chunk_bins density/number file density_water.profile
+fix             density_na Na_ions ave/chunk 100 500 50000 chunk_bins density/number file density_na.profile
+fix             density_cl Cl_ions ave/chunk 100 500 50000 chunk_bins density/number file density_cl.profile
+# Compute temperature profile for the entire fluid in bins
+fix             temp_profile fluid ave/chunk 100 500 50000 chunk_bins temp file tempFluid.profile
+
+variable        q_bot equal f_heat_bot
+variable        q_top equal f_heat_top
+
+fix             avg_heat_flux all ave/time 100 500 50000 &
+                v_q_bot v_q_top &
+                file heat_flux.dat
+
+# Define variables for thermo output
+variable        step_var equal step
+variable        bot_temp equal c_botWallTemp
+variable        top_temp equal c_topWallTemp
+variable        fluid_temp equal c_FluidTemp
+variable        press_var equal press
+variable        q_bot_var equal f_heat_bot
+variable        q_top_var equal f_heat_top
+
+# Write thermo data to file every 1000 steps
+fix             thermo_output all print 1000 "${step_var} ${bot_temp} ${top_temp} ${q_bot_var} ${q_top_var}" &
+                file production_thermo.dat screen no title "# step botWallTemp topWallTemp heat_bottom heat_top"
+
+# Turn off default thermo output to terminal
+thermo          0
+
+
+# Run the boiling simulation
+run             500000

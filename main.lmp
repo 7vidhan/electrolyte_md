@@ -1,0 +1,109 @@
+# ------------------------------------------------------------------------------
+# LAMMPS Script for Argon Boiling over Platinum Wall
+# ------------------------------------------------------------------------------
+
+# mpirun -np 4 lmp -in main.lmp 
+
+# 1. INITIALIZATION
+units           metal           # Energy = eV, Time = ps, Distance = Angstrom
+dimension       3
+boundary        p p f           # Periodic in X/Y, Fixed in Z (Non-periodic)
+atom_style      atomic
+
+# 2. REGION AND GEOMETRY DEFINITION
+# Create simulation box
+region          box block 0 39.2 0 39.2 -1 61 units box
+create_box        2 box           # Type 1: Pt, Type 2: mW Water
+
+# Create Platinum Wall (FCC Lattice)
+# Pt lattice constant approx 3.92 Angstrom
+lattice         fcc 3.92
+region          bottom_wall_region block INF INF INF INF 0 6 units box
+create_atoms    1 region bottom_wall_region
+region          top_wall_region block INF INF INF INF 53 61 units box
+create_atoms    1 region top_wall_region
+
+# Create Liquid mW Water (FCC Lattice initialization)
+# mW lattice constant approx 3.1 Angstrom for dense liquid initialization
+lattice           fcc 3.1
+region            fluid_region block INF INF INF INF 20 30 units box
+create_atoms      2 region fluid_region
+
+# 3. DEFINE MASSES
+mass              1 195.08          # Platinum
+mass              2 18.015          # mW Water (approx mass of H2O)
+
+# 4. DEFINE GROUPS
+group             bottom_wall region bottom_wall_region
+group             top_wall region top_wall_region
+group             pt_wall type 1
+group             mW_water  type 2 # Changed from argon
+
+# 5. INTERATOMIC POTENTIALS (Hybrid SW/LJ)
+pair_style        hybrid/overlay sw lj/cut 10.0
+
+# Define SW potential for mW-mW interactions (Type 2-2)
+# Syntax: pair_coeff * * sw filename element1 element2
+# Use NULL for atoms not described by this potential
+pair_coeff        * * sw mW_metal.sw NULL mW
+
+# Define LJ potentials for Pt-Pt and Pt-mW
+pair_coeff        1 1 lj/cut 0.6 2.5       # Pt-Pt
+pair_coeff        1 2 lj/cut 0.05 3.0      # Pt-mW interaction (wettability)
+
+# 6. SETUP: DYNAMICS AND CONSTRAINTS
+
+# Tether Platinum atoms to their initial positions so the wall stays solid
+# This simulates a solid lattice vibrating without needing an EAM potential
+fix               tether_bottom bottom_wall spring/self 50.0
+fix               tether_top top_wall spring/self 50.0
+
+# --- NEW: Add Gravity to hold the fluid down ---
+# Magnitude 0.1 is "Nano-Gravity" (Stronger than Earth gravity to work at this scale)
+#fix             g1 argon gravity 1e-6 vector 0 0 -1
+
+# 7. EQUILIBRATION (Liquid Phase)
+# We want to settle the Argon at 90K (Liquid state)
+velocity        all create 300.0 12345 dist gaussian
+
+# Thermostat everything to 300K
+fix               1 pt_wall nvt temp 300.0 300.0 0.1
+fix               2 mW_water nvt temp 300.0 300.0 0.1
+timestep          0.001          # Reduced timestep recommended for stability
+
+# Visual output
+compute WaterTemp mW_water temp
+compute PtTemp pt_wall temp
+dump              1 all custom 500 equilibrate.lammpstrj id type x y z vx vy vz
+thermo            500
+thermo_style      custom step c_PtTemp c_WaterTemp press pe ke
+
+run             50000 # Quick equilibration
+undump 1
+
+# 8. BOILING PHASE
+# Remove previous thermostat
+unfix           1
+unfix           2
+
+# HEATING STRATEGY:
+# 1. Heat the Wall to 500K Hot using Langevin
+fix               heat_bottom bottom_wall langevin 500.0 500.0 0.1 65432 tally yes
+fix               integrate_bottom bottom_wall nve
+
+# 2. Cool the Top Wall to 300K
+fix               heat_top top_wall langevin 300.0 300.0 0.1 12345 tally yes
+fix               integrate_top top_wall nve
+
+# 3. Water evolves naturally (NVE)
+fix               integrate_water mW_water nve # Changed group name
+
+# Reset timestep counter for clean data
+reset_timestep    0
+
+# --- NEW: Start recording the boiling file ---
+dump              2 all custom 500 boiling_mW_water.lammpstrj id type x y z vx vy vz
+# ---------------------------------------------
+
+# Run the boiling simulation
+run               100000
